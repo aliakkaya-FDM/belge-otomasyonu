@@ -18,7 +18,7 @@ st.set_page_config(
 st.title("Word + Excel Belge Otomasyonu")
 st.write(
     "Excel verilerini birden fazla Word şablonundaki `<<Etiket>>` alanlarına yerleştirir; "
-    "değeri sıfır (0) veya boş olan etiketlerin satırlarını sayfa düzenini koruyarak temizler."
+    "değeri sıfır (0) veya boş olan etiketleri kuralına göre işler."
 )
 
 if "excel_key" not in st.session_state:
@@ -97,7 +97,9 @@ def paragrafta_sayfa_kirilmasi_var_mi(paragraph):
     if paragraph.paragraph_format.page_break_before:
         return True
     p_elem = paragraph._element
-    breaks = p_elem.findall(".//{http://schemas.openxmlformats.org/wordprocessingml/2006/main}br")
+    breaks = p_elem.findall(
+        ".//{http://schemas.openxmlformats.org/wordprocessingml/2006/main}br"
+    )
     for br in breaks:
         if br.get("{http://schemas.openxmlformats.org/wordprocessingml/2006/main}type") == "page":
             return True
@@ -105,14 +107,10 @@ def paragrafta_sayfa_kirilmasi_var_mi(paragraph):
 
 
 def run_bazli_metin_guncelle(paragraph, replacements, sadece_sifir=False):
-    """
-    Mümkün olduğunca run biçimlendirmesini koruyarak <<Etiket>> değişimi yapar.
-    Etiket birden fazla run'a bölünmüşse birleştirip ilk ilgili run'a yazar.
-    """
     if not paragraph.runs:
         return
 
-    # Önce tek bir run içinde geçen etiketleri değiştir
+    # 1) Tek bir run içinde geçen etiketleri değiştir
     for run in paragraph.runs:
         if "<<" not in run.text:
             continue
@@ -126,34 +124,51 @@ def run_bazli_metin_guncelle(paragraph, replacements, sadece_sifir=False):
                     new_text = new_text.replace(tag, str(value))
         run.text = new_text
 
-    # Hâlâ run'lara bölünmüş etiket kaldıysa birleştirerek değiştir
-    full_text = "".join(r.text for r in paragraph.runs)
-    if "<<" in full_text:
-        updated_full = full_text
-        for key, value in replacements.items():
-            tag = f"<<{key}>>"
-            if tag in updated_full:
-                if sifir_veya_bos_mu(value, sadece_sifir=sadece_sifir):
-                    updated_full = updated_full.replace(tag, "")
-                else:
-                    updated_full = updated_full.replace(tag, str(value))
+    # 2) Birden fazla run'a bölünmüş etiketleri birleştirip ilk ilgili run'a yaz
+    runs_text = [r.text for r in paragraph.runs]
+    combined = "".join(runs_text)
+    if "<<" not in combined:
+        return
 
-        if updated_full != full_text:
-            paragraph.runs[0].text = updated_full
-            for r in paragraph.runs[1:]:
-                r.text = ""
+    updated = combined
+    for key, value in replacements.items():
+        tag = f"<<{key}>>"
+        if tag in updated:
+            if sifir_veya_bos_mu(value, sadece_sifir=sadece_sifir):
+                updated = updated.replace(tag, "")
+            else:
+                updated = updated.replace(tag, str(value))
+
+    if updated == combined:
+        return
+
+    # Etiketin başladığı run'ı bulup güncellenmiş metni oraya koy, diğer parçaları temizle
+    first_tag_start = combined.find("<<")
+    pos = 0
+    target_idx = 0
+    for idx, txt in enumerate(runs_text):
+        next_pos = pos + len(txt)
+        if pos <= first_tag_start < next_pos:
+            target_idx = idx
+            break
+        pos = next_pos
+
+    for idx, run in enumerate(paragraph.runs):
+        if idx == target_idx:
+            run.text = updated
+        elif idx > target_idx:
+            run.text = ""
 
 
-def paragrafta_degistir(paragraph, replacements, sadece_sifir=False):
+def paragrafta_degistir(
+    paragraph, replacements, sadece_sifir=False, sayfa_duzeni_koru=True
+):
     p_elem = paragraph._element
     original_text = paragraph.text
     if not original_text:
         return
 
-    if paragrafta_sayfa_kirilmasi_var_mi(paragraph):
-        run_bazli_metin_guncelle(paragraph, replacements, sadece_sifir=sadece_sifir)
-        return
-
+    has_page_break = paragrafta_sayfa_kirilmasi_var_mi(paragraph)
     has_soft_break = (
         len(
             p_elem.findall(
@@ -172,7 +187,13 @@ def paragrafta_degistir(paragraph, replacements, sadece_sifir=False):
     tum_etiketler = re.findall(r"<<.*?>>", original_text)
     baska_etiket_var = any(t not in matched_zero_tags for t in tum_etiketler)
 
-    if len(matched_zero_tags) == 1 and not has_soft_break and not baska_etiket_var:
+    if (
+        not sayfa_duzeni_koru
+        and len(matched_zero_tags) == 1
+        and not has_page_break
+        and not has_soft_break
+        and not baska_etiket_var
+    ):
         hedef_tag = matched_zero_tags[0]
         kalan = original_text.replace(hedef_tag, "")
         kalan_temiz = re.sub(r"[:\-–—\s]+$", "", kalan).strip()
@@ -182,15 +203,26 @@ def paragrafta_degistir(paragraph, replacements, sadece_sifir=False):
                 parent.remove(p_elem)
                 return
 
+    # Sayfa düzenini korumak veya silinmeyen satırlarda: sıfır/boş etiketli satırın başlığını da temizle
+    if sayfa_duzeni_koru and len(matched_zero_tags) == 1 and not baska_etiket_var:
+        hedef_tag = matched_zero_tags[0]
+        kalan = original_text.replace(hedef_tag, "")
+        kalan_temiz = re.sub(r"[:\-–—\s]+$", "", kalan).strip()
+        if kalan_temiz == "" or re.fullmatch(r"[^<<>>\n\r]+:\s*", kalan.strip()):
+            for run in paragraph.runs:
+                run.text = ""
+            return
+
     run_bazli_metin_guncelle(paragraph, replacements, sadece_sifir=sadece_sifir)
 
 
-def tabloda_degistir(table, replacements, sadece_sifir=False):
+def tabloda_degistir(
+    table, replacements, sadece_sifir=False, sayfa_duzeni_koru=True
+):
     for row in reversed(table.rows):
         row_text = " ".join(cell.text for cell in row.cells)
         row_etiketleri = re.findall(r"<<.*?>>", row_text)
 
-        # Satırda yalnızca tek bir etiket varsa ve bu etiket sıfır/boşsa satırı sil
         satiri_sil = False
         if len(row_etiketleri) == 1:
             tek_etiket = row_etiketleri[0]
@@ -201,40 +233,82 @@ def tabloda_degistir(table, replacements, sadece_sifir=False):
                     satiri_sil = True
                     break
 
-        if satiri_sil:
+        if satiri_sil and not sayfa_duzeni_koru:
             tr_element = row._element
             tr_element.getparent().remove(tr_element)
             continue
 
         for cell in row.cells:
             for paragraph in cell.paragraphs:
-                paragrafta_degistir(paragraph, replacements, sadece_sifir=sadece_sifir)
+                paragrafta_degistir(
+                    paragraph,
+                    replacements,
+                    sadece_sifir=sadece_sifir,
+                    sayfa_duzeni_koru=sayfa_duzeni_koru,
+                )
 
             for nested_table in cell.tables:
-                tabloda_degistir(nested_table, replacements, sadece_sifir=sadece_sifir)
+                tabloda_degistir(
+                    nested_table,
+                    replacements,
+                    sadece_sifir=sadece_sifir,
+                    sayfa_duzeni_koru=sayfa_duzeni_koru,
+                )
 
 
-def belgeyi_doldur(template_path, output_path, replacements, sadece_sifir=False):
+def belgeyi_doldur(
+    template_path, output_path, replacements, sadece_sifir=False, sayfa_duzeni_koru=True
+):
     doc = Document(template_path)
 
     for paragraph in doc.paragraphs:
-        paragrafta_degistir(paragraph, replacements, sadece_sifir=sadece_sifir)
+        paragrafta_degistir(
+            paragraph,
+            replacements,
+            sadece_sifir=sadece_sifir,
+            sayfa_duzeni_koru=sayfa_duzeni_koru,
+        )
 
     for table in doc.tables:
-        tabloda_degistir(table, replacements, sadece_sifir=sadece_sifir)
+        tabloda_degistir(
+            table,
+            replacements,
+            sadece_sifir=sadece_sifir,
+            sayfa_duzeni_koru=sayfa_duzeni_koru,
+        )
 
     for section in doc.sections:
         for paragraph in section.header.paragraphs:
-            paragrafta_degistir(paragraph, replacements, sadece_sifir=sadece_sifir)
+            paragrafta_degistir(
+                paragraph,
+                replacements,
+                sadece_sifir=sadece_sifir,
+                sayfa_duzeni_koru=sayfa_duzeni_koru,
+            )
 
         for table in section.header.tables:
-            tabloda_degistir(table, replacements, sadece_sifir=sadece_sifir)
+            tabloda_degistir(
+                table,
+                replacements,
+                sadece_sifir=sadece_sifir,
+                sayfa_duzeni_koru=sayfa_duzeni_koru,
+            )
 
         for paragraph in section.footer.paragraphs:
-            paragrafta_degistir(paragraph, replacements, sadece_sifir=sadece_sifir)
+            paragrafta_degistir(
+                paragraph,
+                replacements,
+                sadece_sifir=sadece_sifir,
+                sayfa_duzeni_koru=sayfa_duzeni_koru,
+            )
 
         for table in section.footer.tables:
-            tabloda_degistir(table, replacements, sadece_sifir=sadece_sifir)
+            tabloda_degistir(
+                table,
+                replacements,
+                sadece_sifir=sadece_sifir,
+                sayfa_duzeni_koru=sayfa_duzeni_koru,
+            )
 
     doc.save(output_path)
 
@@ -254,16 +328,26 @@ word_files = st.file_uploader(
     key=f"word_uploader_{st.session_state.word_key}",
 )
 
-st.subheader("3. Satır Silme Kuralı")
+st.subheader("3. Satır Silme ve Sayfa Düzeni Ayarları")
 silme_modu = st.radio(
-    "Etiket değeri 0 ise satır silme davranışı:",
+    "Etiket değeri 0 ise ne kabul edilsin?",
     options=[
         "0 veya boş (boş hücreler de sıfır gibi işlenir)",
-        "Yalnızca 0 (boş hücreler boş bırakılır, satır silinmez)",
+        "Yalnızca 0 (boş hücreler boş bırakılır)",
     ],
     index=0,
 )
 sadece_sifir = silme_modu.startswith("Yalnızca 0")
+
+duzen_modu = st.radio(
+    "Satır temizleme davranışı:",
+    options=[
+        "Sayfa düzenini koru (satırı/etiketi boşalt, sayfa kaydırma)",
+        "Satırı tamamen belgeden sil (sayfa kaymasına yol açabilir)",
+    ],
+    index=0,
+)
+sayfa_duzeni_koru = duzen_modu.startswith("Sayfa düzenini koru")
 
 st.info(
     "Word içinde etiketleri şu şekilde yaz: `<<Personel Adı>>`. "
@@ -350,6 +434,7 @@ if excel_file and word_files:
                                 output_path=output_path,
                                 replacements=replacements,
                                 sadece_sifir=sadece_sifir,
+                                sayfa_duzeni_koru=sayfa_duzeni_koru,
                             )
 
                             zip_path = os.path.join(personel_klasor_adi, output_file_name)
