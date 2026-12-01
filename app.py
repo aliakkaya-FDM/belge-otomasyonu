@@ -93,6 +93,11 @@ def sifir_veya_bos_veya_tire_mi(val, sadece_sifir=False):
         return False
 
 
+def etiket_pattern(key):
+    escaped = re.escape(str(key).strip())
+    return re.compile(rf"<<\s*{escaped}\s*>>")
+
+
 def paragraf_metnini_guncelle(paragraph, new_text):
     if paragraph.runs:
         paragraph.runs[0].text = new_text
@@ -110,15 +115,14 @@ def paragrafta_degistir(paragraph, replacements, sadece_sifir=False):
     full_text = original_text
 
     for key, value in replacements.items():
-        tag = f"<<{key}>>"
-        if tag not in full_text:
+        pat = etiket_pattern(key)
+        if not pat.search(full_text):
             continue
 
         if sifir_veya_bos_veya_tire_mi(value, sadece_sifir=sadece_sifir):
-            onceki_hal = full_text.replace(tag, "")
+            onceki_hal = pat.sub("", full_text)
             kalan_temiz = re.sub(r"[:\-–—\s]+$", "", onceki_hal).strip()
 
-            # Paragrafta başka <<Etiket>> yoksa ve kalan metin boşsa veya yalnızca başlık ise paragrafı sil
             baska_etiket_var = bool(re.search(r"<<.*?>>", onceki_hal))
             if not baska_etiket_var and (
                 kalan_temiz == "" or re.fullmatch(r"[^<<>>\n\r]+:\s*", onceki_hal.strip())
@@ -131,7 +135,7 @@ def paragrafta_degistir(paragraph, replacements, sadece_sifir=False):
 
             full_text = onceki_hal
         else:
-            full_text = full_text.replace(tag, str(value))
+            full_text = pat.sub(lambda _: str(value), full_text)
 
     if original_text != full_text:
         paragraf_metnini_guncelle(paragraph, full_text)
@@ -139,16 +143,25 @@ def paragrafta_degistir(paragraph, replacements, sadece_sifir=False):
 
 def tabloda_degistir(table, replacements, sadece_sifir=False):
     for row in reversed(table.rows):
-        row_text = " ".join(cell.text for cell in row.cells)
+        # Tek bir mantıksal sütuna sahip (ör. tek hücreli) satırlar dışındaki çok sütunlu
+        # satırları (imza blokları vb.) tamamen silmeyip hücre içindeki etiketleri temizleriz.
+        benzersiz_hucre_metinleri = []
+        for cell in row.cells:
+            txt = cell.text.strip()
+            if txt not in benzersiz_hucre_metinleri:
+                benzersiz_hucre_metinleri.append(txt)
+
+        row_text = " ".join(benzersiz_hucre_metinleri)
+        satir_etiketleri = re.findall(r"<<.*?>>", row_text)
 
         satiri_sil = False
-        for key, value in replacements.items():
-            tag = f"<<{key}>>"
-            if tag in row_text and sifir_veya_bos_veya_tire_mi(
-                value, sadece_sifir=sadece_sifir
-            ):
-                satiri_sil = True
-                break
+        if len(benzersiz_hucre_metinleri) <= 2 and len(satir_etiketleri) == 1:
+            for key, value in replacements.items():
+                if etiket_pattern(key).search(row_text) and sifir_veya_bos_veya_tire_mi(
+                    value, sadece_sifir=sadece_sifir
+                ):
+                    satiri_sil = True
+                    break
 
         if satiri_sil:
             tr_element = row._element
