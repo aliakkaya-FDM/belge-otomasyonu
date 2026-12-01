@@ -106,58 +106,13 @@ def paragrafta_sayfa_kirilmasi_var_mi(paragraph):
     return False
 
 
-def run_bazli_metin_guncelle(paragraph, replacements, sadece_sifir=False):
-    if not paragraph.runs:
-        return
-
-    # 1) Tek bir run içinde geçen etiketleri değiştir
-    for run in paragraph.runs:
-        if "<<" not in run.text:
-            continue
-        new_text = run.text
-        for key, value in replacements.items():
-            tag = f"<<{key}>>"
-            if tag in new_text:
-                if sifir_veya_bos_mu(value, sadece_sifir=sadece_sifir):
-                    new_text = new_text.replace(tag, "")
-                else:
-                    new_text = new_text.replace(tag, str(value))
-        run.text = new_text
-
-    # 2) Birden fazla run'a bölünmüş etiketleri birleştirip ilk ilgili run'a yaz
-    runs_text = [r.text for r in paragraph.runs]
-    combined = "".join(runs_text)
-    if "<<" not in combined:
-        return
-
-    updated = combined
-    for key, value in replacements.items():
-        tag = f"<<{key}>>"
-        if tag in updated:
-            if sifir_veya_bos_mu(value, sadece_sifir=sadece_sifir):
-                updated = updated.replace(tag, "")
-            else:
-                updated = updated.replace(tag, str(value))
-
-    if updated == combined:
-        return
-
-    # Etiketin başladığı run'ı bulup güncellenmiş metni oraya koy, diğer parçaları temizle
-    first_tag_start = combined.find("<<")
-    pos = 0
-    target_idx = 0
-    for idx, txt in enumerate(runs_text):
-        next_pos = pos + len(txt)
-        if pos <= first_tag_start < next_pos:
-            target_idx = idx
-            break
-        pos = next_pos
-
-    for idx, run in enumerate(paragraph.runs):
-        if idx == target_idx:
-            run.text = updated
-        elif idx > target_idx:
-            run.text = ""
+def paragraf_metnini_yaz(paragraph, new_text):
+    if paragraph.runs:
+        paragraph.runs[0].text = new_text
+        for r in paragraph.runs[1:]:
+            r.text = ""
+    else:
+        paragraph.add_run(new_text)
 
 
 def paragrafta_degistir(
@@ -165,7 +120,7 @@ def paragrafta_degistir(
 ):
     p_elem = paragraph._element
     original_text = paragraph.text
-    if not original_text:
+    if not original_text or "<<" not in original_text:
         return
 
     has_page_break = paragrafta_sayfa_kirilmasi_var_mi(paragraph)
@@ -178,6 +133,7 @@ def paragrafta_degistir(
         > 0
     )
 
+    # Bu paragrafta geçen etiketlerden sıfır/boş olanları bul
     matched_zero_tags = []
     for key, value in replacements.items():
         tag = f"<<{key}>>"
@@ -187,33 +143,37 @@ def paragrafta_degistir(
     tum_etiketler = re.findall(r"<<.*?>>", original_text)
     baska_etiket_var = any(t not in matched_zero_tags for t in tum_etiketler)
 
-    if (
-        not sayfa_duzeni_koru
-        and len(matched_zero_tags) == 1
-        and not has_page_break
-        and not has_soft_break
-        and not baska_etiket_var
-    ):
+    # Paragrafta tek bir sıfır/boş etiket varsa ve başka etiket yoksa satır silme/temizleme kontrolü
+    if len(matched_zero_tags) == 1 and not has_soft_break and not baska_etiket_var:
         hedef_tag = matched_zero_tags[0]
         kalan = original_text.replace(hedef_tag, "")
         kalan_temiz = re.sub(r"[:\-–—\s]+$", "", kalan).strip()
-        if kalan_temiz == "" or re.fullmatch(r"[^<<>>\n\r]+:\s*", kalan.strip()):
-            parent = p_elem.getparent()
-            if parent is not None:
-                parent.remove(p_elem)
+        sadece_baslik = kalan_temiz == "" or re.fullmatch(
+            r"[^<<>>\n\r]+:\s*", kalan.strip()
+        )
+
+        if sadece_baslik:
+            if not sayfa_duzeni_koru and not has_page_break:
+                parent = p_elem.getparent()
+                if parent is not None:
+                    parent.remove(p_elem)
+                    return
+            else:
+                paragraf_metnini_yaz(paragraph, "")
                 return
 
-    # Sayfa düzenini korumak veya silinmeyen satırlarda: sıfır/boş etiketli satırın başlığını da temizle
-    if sayfa_duzeni_koru and len(matched_zero_tags) == 1 and not baska_etiket_var:
-        hedef_tag = matched_zero_tags[0]
-        kalan = original_text.replace(hedef_tag, "")
-        kalan_temiz = re.sub(r"[:\-–—\s]+$", "", kalan).strip()
-        if kalan_temiz == "" or re.fullmatch(r"[^<<>>\n\r]+:\s*", kalan.strip()):
-            for run in paragraph.runs:
-                run.text = ""
-            return
+    # Tek geçişte etiketleri değiştir (asla ikinci kez tarama)
+    updated_text = original_text
+    for key, value in replacements.items():
+        tag = f"<<{key}>>"
+        if tag in updated_text:
+            if sifir_veya_bos_mu(value, sadece_sifir=sadece_sifir):
+                updated_text = updated_text.replace(tag, "")
+            else:
+                updated_text = updated_text.replace(tag, str(value))
 
-    run_bazli_metin_guncelle(paragraph, replacements, sadece_sifir=sadece_sifir)
+    if updated_text != original_text:
+        paragraf_metnini_yaz(paragraph, updated_text)
 
 
 def tabloda_degistir(
