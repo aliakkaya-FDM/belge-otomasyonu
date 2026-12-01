@@ -100,40 +100,67 @@ def satir_bolunmesini_engelle(row):
         tr_pr.append(OxmlElement("w:cantSplit"))
 
 
-def paragrafta_degistir(paragraph, replacements, sadece_sifir=False):
-    if not paragraph.text or "<<" not in paragraph.text:
+def run_biçimini_koruyarak_degistir(paragraph, degisimler):
+    if not paragraph.runs:
         return
 
-    # 1) Tek run içinde geçen etiketleri kendi run'ında değiştir (biçim ve satır kırılımı bozulmaz)
-    if paragraph.runs:
-        for run in paragraph.runs:
-            if "<<" not in run.text:
-                continue
-            yeni_run_metni = run.text
-            for key, value in replacements.items():
-                tag = f"<<{key}>>"
-                if tag in yeni_run_metni:
-                    yeni_deger = "" if silinecek_deger_mi(value, sadece_sifir=sadece_sifir) else value
-                    yeni_run_metni = yeni_run_metni.replace(tag, yeni_deger)
-            run.text = yeni_run_metni
+    for run in paragraph.runs:
+        if "<<" not in run.text:
+            continue
+        txt = run.text
+        for tag, yeni_deger in degisimler:
+            if tag in txt:
+                txt = txt.replace(tag, yeni_deger)
+        run.text = txt
 
-    # 2) Birden fazla run'a bölünmüş etiket kaldıysa birleştirip tek yerde değiştir
-    birlesik = "".join(r.text for r in paragraph.runs) if paragraph.runs else paragraph.text
+    birlesik = "".join(r.text for r in paragraph.runs)
     if "<<" in birlesik:
-        guncel = birlesik
-        for key, value in replacements.items():
-            tag = f"<<{key}>>"
-            if tag in guncel:
-                yeni_deger = "" if silinecek_deger_mi(value, sadece_sifir=sadece_sifir) else value
-                guncel = guncel.replace(tag, yeni_deger)
+        updated = birlesik
+        for tag, yeni_deger in degisimler:
+            if tag in updated:
+                updated = updated.replace(tag, yeni_deger)
+        if updated != birlesik:
+            paragraph.runs[0].text = updated
+            for r in paragraph.runs[1:]:
+                r.text = ""
 
-        if guncel != birlesik:
-            if paragraph.runs:
-                paragraph.runs[0].text = guncel
-                for r in paragraph.runs[1:]:
-                    r.text = ""
-            else:
-                paragraph.add_run(guncel)
+
+def paragrafta_degistir(paragraph, replacements, sadece_sifir=False, tablo_icinde=False):
+    original_text = paragraph.text
+    if not original_text or "<<" not in original_text:
+        return
+
+    full_text = original_text
+    degisimler = []
+
+    for key, value in replacements.items():
+        tag = f"<<{key}>>"
+        if tag not in full_text:
+            continue
+
+        if silinecek_deger_mi(value, sadece_sifir=sadece_sifir):
+            kalan = full_text.replace(tag, "").strip()
+            kalan_temiz = re.sub(r"[:\-–—\s]+$", "", kalan).strip()
+            baska_etiket_var = bool(re.search(r"<<.*?>>", kalan))
+
+            # Tablo dışındaki tekil kalem satırlarını (İhbar Tazminatı : <<...>> gibi) tamamen sil
+            if not tablo_icinde and not baska_etiket_var and (
+                kalan == "" or kalan_temiz == "" or re.fullmatch(r"[^<<>>\n\r]+:\s*", kalan)
+            ):
+                p_element = paragraph._element
+                parent = p_element.getparent()
+                if parent is not None:
+                    parent.remove(p_element)
+                return
+
+            degisimler.append((tag, ""))
+            full_text = full_text.replace(tag, "")
+        else:
+            degisimler.append((tag, value))
+            full_text = full_text.replace(tag, value)
+
+    if degisimler:
+        run_biçimini_koruyarak_degistir(paragraph, degisimler)
 
 
 def tabloda_degistir(table, replacements, sadece_sifir=False):
@@ -141,7 +168,9 @@ def tabloda_degistir(table, replacements, sadece_sifir=False):
         satir_bolunmesini_engelle(row)
         for cell in row.cells:
             for paragraph in cell.paragraphs:
-                paragrafta_degistir(paragraph, replacements, sadece_sifir=sadece_sifir)
+                paragrafta_degistir(
+                    paragraph, replacements, sadece_sifir=sadece_sifir, tablo_icinde=True
+                )
 
             for nested_table in cell.tables:
                 tabloda_degistir(nested_table, replacements, sadece_sifir=sadece_sifir)
@@ -151,20 +180,26 @@ def belgeyi_doldur(template_path, output_path, replacements, sadece_sifir=False)
     doc = Document(template_path)
 
     for paragraph in doc.paragraphs:
-        paragrafta_degistir(paragraph, replacements, sadece_sifir=sadece_sifir)
+        paragrafta_degistir(
+            paragraph, replacements, sadece_sifir=sadece_sifir, tablo_icinde=False
+        )
 
     for table in doc.tables:
         tabloda_degistir(table, replacements, sadece_sifir=sadece_sifir)
 
     for section in doc.sections:
         for paragraph in section.header.paragraphs:
-            paragrafta_degistir(paragraph, replacements, sadece_sifir=sadece_sifir)
+            paragrafta_degistir(
+                paragraph, replacements, sadece_sifir=sadece_sifir, tablo_icinde=False
+            )
 
         for table in section.header.tables:
             tabloda_degistir(table, replacements, sadece_sifir=sadece_sifir)
 
         for paragraph in section.footer.paragraphs:
-            paragrafta_degistir(paragraph, replacements, sadece_sifir=sadece_sifir)
+            paragrafta_degistir(
+                paragraph, replacements, sadece_sifir=sadece_sifir, tablo_icinde=False
+            )
 
         for table in section.footer.tables:
             tabloda_degistir(table, replacements, sadece_sifir=sadece_sifir)
@@ -189,13 +224,13 @@ word_files = st.file_uploader(
     key=f"word_uploader_{st.session_state.word_key}"
 )
 
-st.subheader("3. Sıfır / Boş / '-' Değer Kuralı")
+st.subheader("3. Satır Silme Kuralı")
 
 silme_modu = st.radio(
-    "Etiket değeri 0, boş veya '-' ise:",
+    "Etiket değeri 0, boş veya '-' ise satır silme davranışı:",
     options=[
         "0, boş veya '-' (boş ve '-' hücreler de sıfır gibi işlenir)",
-        "Yalnızca 0 / '-' (boş hücreler boş bırakılır)",
+        "Yalnızca 0 / '-' (boş hücreler boş bırakılır, satır silinmez)",
     ],
     index=0,
 )
