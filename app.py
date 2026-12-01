@@ -10,16 +10,18 @@ from docx import Document
 
 
 st.set_page_config(
-    page_title="Word + Excel Belge Otomasyonu v2",
+    page_title="Word + Excel Belge Otomasyonu",
     page_icon="📄",
     layout="centered",
 )
 
 st.title("Word + Excel Belge Otomasyonu")
+
 st.write(
-    "Excel verilerini birden fazla Word şablonundaki `<<Etiket>>` alanlarına yerleştirir; "
-    "değeri 0, boş veya '-' olan ödeme/metin satırlarını belgeden siler."
+    "Tek Excel dosyasındaki verileri birden fazla Word şablonundaki "
+    "<<Etiket>> alanlarına otomatik yerleştirir."
 )
+
 
 if "excel_key" not in st.session_state:
     st.session_state.excel_key = 0
@@ -54,21 +56,6 @@ def temiz_dosya_adi(value):
     return value or "belge"
 
 
-def görünmez_temizle(text):
-    if text is None:
-        return ""
-    s = str(text)
-    s = s.replace("\xa0", " ").replace("\u200b", "").replace("\r", " ").replace("\n", " ")
-    return s
-
-
-def metin_normalize(text):
-    s = görünmez_temizle(text).strip()
-    s = re.sub(r"\s+", " ", s)
-    s = s.replace("İ", "i").replace("I", "ı").lower()
-    return s
-
-
 def hucre_degerini_duzenle(value):
     if pd.isna(value):
         return ""
@@ -79,24 +66,21 @@ def hucre_degerini_duzenle(value):
     if isinstance(value, float) and value.is_integer():
         return str(int(value))
 
-    return görünmez_temizle(value).strip()
+    return str(value)
 
 
-def sifir_veya_bos_veya_tire_mi(val, sadece_sifir=False):
+def silinecek_deger_mi(val, sadece_sifir=False):
     if val is None:
         return not sadece_sifir
 
-    s = görünmez_temizle(val).strip()
+    s = str(val).strip()
     if s == "":
         return not sadece_sifir
 
     if s in {"-", "–", "—"}:
         return True
 
-    temiz = re.sub(r"[^\d,.-]", "", s)
-    if temiz in {"", "-", ",", "."}:
-        return not sadece_sifir
-
+    temiz = s.replace("TL", "").replace("tl", "").strip()
     if "," in temiz and "." in temiz:
         temiz = temiz.replace(".", "").replace(",", ".")
     elif "," in temiz:
@@ -108,20 +92,7 @@ def sifir_veya_bos_veya_tire_mi(val, sadece_sifir=False):
         return False
 
 
-def deger_bul(raw_tag_inner, exact_map, norm_map):
-    # Önce birebir (baş/son boşluk temizlenmiş) eşleşme dene
-    cleaned = görünmez_temizle(raw_tag_inner).strip()
-    if cleaned in exact_map:
-        return True, exact_map[cleaned]
-
-    norm_key = metin_normalize(cleaned)
-    if norm_key in norm_map:
-        return True, norm_map[norm_key]
-
-    return False, None
-
-
-def paragraf_metnini_guncelle(paragraph, new_text):
+def paragraf_metnini_yaz(paragraph, new_text):
     if paragraph.runs:
         paragraph.runs[0].text = new_text
         for run in paragraph.runs[1:]:
@@ -130,159 +101,133 @@ def paragraf_metnini_guncelle(paragraph, new_text):
         paragraph.add_run(new_text)
 
 
-def paragrafta_degistir(
-    paragraph, exact_map, norm_map, sadece_sifir=False, tablo_icinde=False, eslesmeyen_etiketler=None
-):
-    raw_text = paragraph.text
-    if not raw_text or "<<" not in raw_text:
+def paragrafta_degistir(paragraph, replacements, sadece_sifir=False, tablo_icinde=False):
+    original_text = paragraph.text
+    if not original_text:
         return
 
-    clean_original = görünmez_temizle(raw_text)
-    etiketler = re.findall(r"<<(.*?)>>", clean_original)
-    if not etiketler:
-        return
+    full_text = original_text
 
-    full_text = clean_original
+    for key, value in replacements.items():
+        tag = f"<<{key}>>"
+        if tag not in full_text:
+            continue
 
-    if not tablo_icinde and len(etiketler) == 1:
-        raw_tag_inner = etiketler[0]
-        bulundu, val = deger_bul(raw_tag_inner, exact_map, norm_map)
-        if bulundu and sifir_veya_bos_veya_tire_mi(val, sadece_sifir=sadece_sifir):
-            tag_full = f"<<{raw_tag_inner}>>"
-            kalan = full_text.replace(tag_full, "").strip()
+        if silinecek_deger_mi(value, sadece_sifir=sadece_sifir):
+            kalan = full_text.replace(tag, "").strip()
             kalan_temiz = re.sub(r"[:\-–—\s]+$", "", kalan).strip()
-            if kalan_temiz == "" or (":" in kalan and len(kalan_temiz) < 45):
+            baska_etiket_var = bool(re.search(r"<<.*?>>", kalan))
+
+            # Satırda başka etiket yoksa ve sadece etiket ya da başlık+etiket varsa satırı/paragrafı sil
+            if not tablo_icinde and not baska_etiket_var and (
+                kalan == "" or kalan_temiz == "" or re.fullmatch(r"[^<<>>\n\r]+:\s*", kalan)
+            ):
                 p_element = paragraph._element
                 parent = p_element.getparent()
                 if parent is not None:
                     parent.remove(p_element)
                 return
 
-    for raw_tag_inner in etiketler:
-        tag_full = f"<<{raw_tag_inner}>>"
-        bulundu, val = deger_bul(raw_tag_inner, exact_map, norm_map)
+            full_text = full_text.replace(tag, "")
+        else:
+            full_text = full_text.replace(tag, value)
 
-        if not bulundu:
-            if eslesmeyen_etiketler is not None:
-                eslesmeyen_etiketler.add(görünmez_temizle(raw_tag_inner).strip())
+    if original_text != full_text:
+        paragraf_metnini_yaz(paragraph, full_text)
+
+
+def tabloda_degistir(table, replacements, sadece_sifir=False):
+    for row in reversed(table.rows):
+        dolu_hucre_metinleri = []
+        for cell in row.cells:
+            txt = cell.text.strip()
+            if txt and txt not in dolu_hucre_metinleri:
+                dolu_hucre_metinleri.append(txt)
+
+        row_text = " ".join(dolu_hucre_metinleri)
+        satir_etiketleri = re.findall(r"<<.*?>>", row_text)
+
+        # Çok sütunlu imza/bilgi satırlarını silmeyip yalnızca tek hücreli/etiketli satırları sil
+        satiri_sil = False
+        if len(dolu_hucre_metinleri) <= 2 and len(satir_etiketleri) == 1:
+            for key, value in replacements.items():
+                tag = f"<<{key}>>"
+                if tag in row_text and silinecek_deger_mi(value, sadece_sifir=sadece_sifir):
+                    satiri_sil = True
+                    break
+
+        if satiri_sil:
+            tr_element = row._element
+            parent = tr_element.getparent()
+            if parent is not None:
+                parent.remove(tr_element)
             continue
 
-        if sifir_veya_bos_veya_tire_mi(val, sadece_sifir=sadece_sifir):
-            full_text = full_text.replace(tag_full, "")
-        else:
-            full_text = full_text.replace(tag_full, str(val))
-
-    if clean_original != full_text:
-        paragraf_metnini_guncelle(paragraph, full_text)
-
-
-def tabloda_degistir(table, exact_map, norm_map, sadece_sifir=False, eslesmeyen_etiketler=None):
-    for row in table.rows:
         for cell in row.cells:
             for paragraph in cell.paragraphs:
                 paragrafta_degistir(
                     paragraph,
-                    exact_map,
-                    norm_map,
+                    replacements,
                     sadece_sifir=sadece_sifir,
                     tablo_icinde=True,
-                    eslesmeyen_etiketler=eslesmeyen_etiketler,
                 )
 
             for nested_table in cell.tables:
-                tabloda_degistir(
-                    nested_table,
-                    exact_map,
-                    norm_map,
-                    sadece_sifir=sadece_sifir,
-                    eslesmeyen_etiketler=eslesmeyen_etiketler,
-                )
+                tabloda_degistir(nested_table, replacements, sadece_sifir=sadece_sifir)
 
 
-def belgeyi_doldur(
-    template_path, output_path, exact_map, norm_map, sadece_sifir=False, eslesmeyen_etiketler=None
-):
+def belgeyi_doldur(template_path, output_path, replacements, sadece_sifir=False):
     doc = Document(template_path)
 
     for paragraph in doc.paragraphs:
         paragrafta_degistir(
-            paragraph,
-            exact_map,
-            norm_map,
-            sadece_sifir=sadece_sifir,
-            tablo_icinde=False,
-            eslesmeyen_etiketler=eslesmeyen_etiketler,
+            paragraph, replacements, sadece_sifir=sadece_sifir, tablo_icinde=False
         )
 
     for table in doc.tables:
-        tabloda_degistir(
-            table,
-            exact_map,
-            norm_map,
-            sadece_sifir=sadece_sifir,
-            eslesmeyen_etiketler=eslesmeyen_etiketler,
-        )
+        tabloda_degistir(table, replacements, sadece_sifir=sadece_sifir)
 
     for section in doc.sections:
         for paragraph in section.header.paragraphs:
             paragrafta_degistir(
-                paragraph,
-                exact_map,
-                norm_map,
-                sadece_sifir=sadece_sifir,
-                tablo_icinde=False,
-                eslesmeyen_etiketler=eslesmeyen_etiketler,
+                paragraph, replacements, sadece_sifir=sadece_sifir, tablo_icinde=False
             )
 
         for table in section.header.tables:
-            tabloda_degistir(
-                table,
-                exact_map,
-                norm_map,
-                sadece_sifir=sadece_sifir,
-                eslesmeyen_etiketler=eslesmeyen_etiketler,
-            )
+            tabloda_degistir(table, replacements, sadece_sifir=sadece_sifir)
 
         for paragraph in section.footer.paragraphs:
             paragrafta_degistir(
-                paragraph,
-                exact_map,
-                norm_map,
-                sadece_sifir=sadece_sifir,
-                tablo_icinde=False,
-                eslesmeyen_etiketler=eslesmeyen_etiketler,
+                paragraph, replacements, sadece_sifir=sadece_sifir, tablo_icinde=False
             )
 
         for table in section.footer.tables:
-            tabloda_degistir(
-                table,
-                exact_map,
-                norm_map,
-                sadece_sifir=sadece_sifir,
-                eslesmeyen_etiketler=eslesmeyen_etiketler,
-            )
+            tabloda_degistir(table, replacements, sadece_sifir=sadece_sifir)
 
     doc.save(output_path)
 
 
 st.subheader("1. Excel Dosyasını Yükle")
+
 excel_file = st.file_uploader(
     "Excel dosyasını yükle",
     type=["xlsx"],
-    key=f"excel_uploader_{st.session_state.excel_key}",
+    key=f"excel_uploader_{st.session_state.excel_key}"
 )
 
 st.subheader("2. Word Şablonlarını Yükle")
+
 word_files = st.file_uploader(
     "Word şablonlarını yükle - birden fazla Word seçebilirsin",
     type=["docx"],
     accept_multiple_files=True,
-    key=f"word_uploader_{st.session_state.word_key}",
+    key=f"word_uploader_{st.session_state.word_key}"
 )
 
 st.subheader("3. Satır Silme Kuralı")
+
 silme_modu = st.radio(
-    "Etiket değeri 0 ise satır silme davranışı:",
+    "Etiket değeri 0, boş veya '-' ise satır silme davranışı:",
     options=[
         "0, boş veya '-' (boş ve '-' hücreler de sıfır gibi işlenir)",
         "Yalnızca 0 / '-' (boş hücreler boş bırakılır, satır silinmez)",
@@ -292,8 +237,8 @@ silme_modu = st.radio(
 sadece_sifir = silme_modu.startswith("Yalnızca")
 
 st.info(
-    "Word içinde etiketleri şu şekilde yaz: `<<Personel Adı>>`. "
-    "Küçük/büyük harf ve baş-son boşluk farkları otomatik eşleştirilir."
+    "Word içinde etiketleri şu şekilde yaz: <<Personel Adı>>. "
+    "Excel sütun adı da birebir Personel Adı olmalı."
 )
 
 
@@ -313,7 +258,7 @@ if excel_file and word_files:
 
         file_name_column = st.selectbox(
             "Personel klasör adında hangi Excel sütunu kullanılsın?",
-            options=df.columns,
+            options=df.columns
         )
 
         total_files = len(df) * len(word_files)
@@ -329,7 +274,6 @@ if excel_file and word_files:
 
             progress_bar = st.progress(0)
             status_text = st.empty()
-            eslesmeyen_etiketler = set()
 
             created_count = 0
 
@@ -351,15 +295,11 @@ if excel_file and word_files:
                     template_paths.append(template_path)
 
                 with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as zip_file:
-                    for _, row in df.iterrows():
-                        exact_map = {}
-                        norm_map = {}
+                    for index, row in df.iterrows():
+                        replacements = {}
 
                         for column in df.columns:
-                            clean_col = görünmez_temizle(column).strip()
-                            val = hucre_degerini_duzenle(row[column])
-                            exact_map[clean_col] = val
-                            norm_map[metin_normalize(clean_col)] = val
+                            replacements[column] = hucre_degerini_duzenle(row[column])
 
                         personel_klasor_adi = temiz_dosya_adi(row[file_name_column])
 
@@ -379,13 +319,15 @@ if excel_file and word_files:
                             belgeyi_doldur(
                                 template_path=template_path,
                                 output_path=output_path,
-                                exact_map=exact_map,
-                                norm_map=norm_map,
+                                replacements=replacements,
                                 sadece_sifir=sadece_sifir,
-                                eslesmeyen_etiketler=eslesmeyen_etiketler,
                             )
 
-                            zip_path = os.path.join(personel_klasor_adi, output_file_name)
+                            zip_path = os.path.join(
+                                personel_klasor_adi,
+                                output_file_name
+                            )
+
                             zip_file.write(output_path, zip_path)
 
                             created_count += 1
@@ -398,18 +340,11 @@ if excel_file and word_files:
 
             st.success("Belgeler başarıyla oluşturuldu.")
 
-            if eslesmeyen_etiketler:
-                st.warning(
-                    "Şu Word etiketlerinin birebir/benzer karşılığı Excel sütunlarında bulunamadı:"
-                )
-                for etiket in sorted(eslesmeyen_etiketler):
-                    st.write(f"- `<<{etiket}>>`")
-
             st.download_button(
                 label="ZIP olarak indir",
                 data=zip_buffer,
                 file_name="olusturulan_belgeler.zip",
-                mime="application/zip",
+                mime="application/zip"
             )
 
     except Exception as e:
