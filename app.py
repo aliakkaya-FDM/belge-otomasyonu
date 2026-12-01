@@ -18,7 +18,7 @@ st.set_page_config(
 st.title("Word + Excel Belge Otomasyonu")
 st.write(
     "Excel verilerini birden fazla Word şablonundaki `<<Etiket>>` alanlarına yerleştirir; "
-    "değeri sıfır (0) veya boş olan etiketlerin satırlarını belgeden siler."
+    "değeri sıfır (0) veya boş olan etiketlerin satırlarını sayfa düzenini koruyarak temizler."
 )
 
 if "excel_key" not in st.session_state:
@@ -93,15 +93,67 @@ def sifir_veya_bos_mu(val, sadece_sifir=False):
         return False
 
 
+def paragrafta_sayfa_kirilmasi_var_mi(paragraph):
+    if paragraph.paragraph_format.page_break_before:
+        return True
+    p_elem = paragraph._element
+    breaks = p_elem.findall(".//{http://schemas.openxmlformats.org/wordprocessingml/2006/main}br")
+    for br in breaks:
+        if br.get("{http://schemas.openxmlformats.org/wordprocessingml/2006/main}type") == "page":
+            return True
+    return False
+
+
+def run_bazli_metin_guncelle(paragraph, replacements, sadece_sifir=False):
+    """
+    Mümkün olduğunca run biçimlendirmesini koruyarak <<Etiket>> değişimi yapar.
+    Etiket birden fazla run'a bölünmüşse birleştirip ilk ilgili run'a yazar.
+    """
+    if not paragraph.runs:
+        return
+
+    # Önce tek bir run içinde geçen etiketleri değiştir
+    for run in paragraph.runs:
+        if "<<" not in run.text:
+            continue
+        new_text = run.text
+        for key, value in replacements.items():
+            tag = f"<<{key}>>"
+            if tag in new_text:
+                if sifir_veya_bos_mu(value, sadece_sifir=sadece_sifir):
+                    new_text = new_text.replace(tag, "")
+                else:
+                    new_text = new_text.replace(tag, str(value))
+        run.text = new_text
+
+    # Hâlâ run'lara bölünmüş etiket kaldıysa birleştirerek değiştir
+    full_text = "".join(r.text for r in paragraph.runs)
+    if "<<" in full_text:
+        updated_full = full_text
+        for key, value in replacements.items():
+            tag = f"<<{key}>>"
+            if tag in updated_full:
+                if sifir_veya_bos_mu(value, sadece_sifir=sadece_sifir):
+                    updated_full = updated_full.replace(tag, "")
+                else:
+                    updated_full = updated_full.replace(tag, str(value))
+
+        if updated_full != full_text:
+            paragraph.runs[0].text = updated_full
+            for r in paragraph.runs[1:]:
+                r.text = ""
+
+
 def paragrafta_degistir(paragraph, replacements, sadece_sifir=False):
     p_elem = paragraph._element
     original_text = paragraph.text
     if not original_text:
         return
 
-    full_text = original_text
+    if paragrafta_sayfa_kirilmasi_var_mi(paragraph):
+        run_bazli_metin_guncelle(paragraph, replacements, sadece_sifir=sadece_sifir)
+        return
 
-    # Paragrafta soft line break (<w:br/>) varsa tüm paragrafı silmek diğer satırları bozabilir
     has_soft_break = (
         len(
             p_elem.findall(
@@ -111,58 +163,43 @@ def paragrafta_degistir(paragraph, replacements, sadece_sifir=False):
         > 0
     )
 
-    # Tek bir sıfır/boş etiket içeren satır paragrafı kontrolü
     matched_zero_tags = []
     for key, value in replacements.items():
         tag = f"<<{key}>>"
-        if tag in full_text and sifir_veya_bos_mu(value, sadece_sifir=sadece_sifir):
+        if tag in original_text and sifir_veya_bos_mu(value, sadece_sifir=sadece_sifir):
             matched_zero_tags.append(tag)
 
-    # Paragrafta başka herhangi bir <<...>> etiketi var mı?
-    tum_etiketler = re.findall(r"<<.*?>>", full_text)
+    tum_etiketler = re.findall(r"<<.*?>>", original_text)
     baska_etiket_var = any(t not in matched_zero_tags for t in tum_etiketler)
 
     if len(matched_zero_tags) == 1 and not has_soft_break and not baska_etiket_var:
         hedef_tag = matched_zero_tags[0]
-        # Etiket kaldırıldığında satırda yalnızca başlık/iki nokta/boşluk kalıyorsa paragrafı sil
-        kalan = full_text.replace(hedef_tag, "")
-        # "İhbar Tazminatı : <<İhbar Tazminatı>>" gibi satırda etiket sonrası/öncesi temizliği
+        kalan = original_text.replace(hedef_tag, "")
         kalan_temiz = re.sub(r"[:\-–—\s]+$", "", kalan).strip()
-        # Eğer satır sadece başlık + ":" şeklindeyse (ör. "İhbar Tazminatı :")
         if kalan_temiz == "" or re.fullmatch(r"[^<<>>\n\r]+:\s*", kalan.strip()):
             parent = p_elem.getparent()
             if parent is not None:
                 parent.remove(p_elem)
                 return
 
-    # Satır silinmeyecekse etiketleri normal şekilde değiştir
-    for key, value in replacements.items():
-        tag = f"<<{key}>>"
-        if tag in full_text:
-            if sifir_veya_bos_mu(value, sadece_sifir=sadece_sifir):
-                full_text = full_text.replace(tag, "")
-            else:
-                full_text = full_text.replace(tag, str(value))
-
-    if original_text != full_text:
-        for run in paragraph.runs:
-            run.text = ""
-        if paragraph.runs:
-            paragraph.runs[0].text = full_text
-        else:
-            paragraph.add_run(full_text)
+    run_bazli_metin_guncelle(paragraph, replacements, sadece_sifir=sadece_sifir)
 
 
 def tabloda_degistir(table, replacements, sadece_sifir=False):
     for row in reversed(table.rows):
         row_text = " ".join(cell.text for cell in row.cells)
+        row_etiketleri = re.findall(r"<<.*?>>", row_text)
 
+        # Satırda yalnızca tek bir etiket varsa ve bu etiket sıfır/boşsa satırı sil
         satiri_sil = False
-        for key, value in replacements.items():
-            tag = f"<<{key}>>"
-            if tag in row_text and sifir_veya_bos_mu(value, sadece_sifir=sadece_sifir):
-                satiri_sil = True
-                break
+        if len(row_etiketleri) == 1:
+            tek_etiket = row_etiketleri[0]
+            for key, value in replacements.items():
+                if f"<<{key}>>" == tek_etiket and sifir_veya_bos_mu(
+                    value, sadece_sifir=sadece_sifir
+                ):
+                    satiri_sil = True
+                    break
 
         if satiri_sil:
             tr_element = row._element
