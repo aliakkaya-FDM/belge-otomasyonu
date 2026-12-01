@@ -75,25 +75,54 @@ def sifir_veya_bos_mu(val, sadece_sifir=False):
     if s == "":
         return not sadece_sifir
 
+    if s in {"-", "–", "—"}:
+        return True
+
+    temiz = re.sub(r"[^\d,.-]", "", s)
+    if temiz in {"", "-", ",", "."}:
+        return not sadece_sifir
+
+    if "," in temiz and "." in temiz:
+        temiz = temiz.replace(".", "").replace(",", ".")
+    elif "," in temiz:
+        temiz = temiz.replace(",", ".")
+
     try:
-        return float(s.replace(",", ".")) == 0.0
+        return float(temiz) == 0.0
     except ValueError:
         return False
 
 
 def paragrafta_degistir(paragraph, replacements, sadece_sifir=False):
+    p_elem = paragraph._element
     original_text = paragraph.text
     full_text = original_text
+
+    has_soft_break = (
+        len(
+            p_elem.findall(
+                ".//{http://schemas.openxmlformats.org/wordprocessingml/2006/main}br"
+            )
+        )
+        > 0
+    )
+
+    for key, value in replacements.items():
+        tag = f"<<{key}>>"
+        if tag in full_text and sifir_veya_bos_mu(value, sadece_sifir=sadece_sifir):
+            if not has_soft_break:
+                kalan = full_text.replace(tag, "").strip()
+                kalan_etiketsiz = re.sub(r"<<.*?>>", "", kalan).replace(":", "").strip()
+                if kalan_etiketsiz == "" or kalan_etiketsiz.endswith(":"):
+                    parent = p_elem.getparent()
+                    if parent is not None:
+                        parent.remove(p_elem)
+                        return
 
     for key, value in replacements.items():
         tag = f"<<{key}>>"
         if tag in full_text:
             if sifir_veya_bos_mu(value, sadece_sifir=sadece_sifir):
-                kalan = full_text.replace(tag, "").strip()
-                if kalan == "":
-                    p_element = paragraph._element
-                    p_element.getparent().remove(p_element)
-                    return
                 full_text = full_text.replace(tag, "")
             else:
                 full_text = full_text.replace(tag, str(value))
