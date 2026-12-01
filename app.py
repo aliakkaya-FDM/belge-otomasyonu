@@ -96,8 +96,12 @@ def sifir_veya_bos_mu(val, sadece_sifir=False):
 def paragrafta_degistir(paragraph, replacements, sadece_sifir=False):
     p_elem = paragraph._element
     original_text = paragraph.text
+    if not original_text:
+        return
+
     full_text = original_text
 
+    # Paragrafta soft line break (<w:br/>) varsa tüm paragrafı silmek diğer satırları bozabilir
     has_soft_break = (
         len(
             p_elem.findall(
@@ -107,18 +111,31 @@ def paragrafta_degistir(paragraph, replacements, sadece_sifir=False):
         > 0
     )
 
+    # Tek bir sıfır/boş etiket içeren satır paragrafı kontrolü
+    matched_zero_tags = []
     for key, value in replacements.items():
         tag = f"<<{key}>>"
         if tag in full_text and sifir_veya_bos_mu(value, sadece_sifir=sadece_sifir):
-            if not has_soft_break:
-                kalan = full_text.replace(tag, "").strip()
-                kalan_etiketsiz = re.sub(r"<<.*?>>", "", kalan).replace(":", "").strip()
-                if kalan_etiketsiz == "" or kalan_etiketsiz.endswith(":"):
-                    parent = p_elem.getparent()
-                    if parent is not None:
-                        parent.remove(p_elem)
-                        return
+            matched_zero_tags.append(tag)
 
+    # Paragrafta başka herhangi bir <<...>> etiketi var mı?
+    tum_etiketler = re.findall(r"<<.*?>>", full_text)
+    baska_etiket_var = any(t not in matched_zero_tags for t in tum_etiketler)
+
+    if len(matched_zero_tags) == 1 and not has_soft_break and not baska_etiket_var:
+        hedef_tag = matched_zero_tags[0]
+        # Etiket kaldırıldığında satırda yalnızca başlık/iki nokta/boşluk kalıyorsa paragrafı sil
+        kalan = full_text.replace(hedef_tag, "")
+        # "İhbar Tazminatı : <<İhbar Tazminatı>>" gibi satırda etiket sonrası/öncesi temizliği
+        kalan_temiz = re.sub(r"[:\-–—\s]+$", "", kalan).strip()
+        # Eğer satır sadece başlık + ":" şeklindeyse (ör. "İhbar Tazminatı :")
+        if kalan_temiz == "" or re.fullmatch(r"[^<<>>\n\r]+:\s*", kalan.strip()):
+            parent = p_elem.getparent()
+            if parent is not None:
+                parent.remove(p_elem)
+                return
+
+    # Satır silinmeyecekse etiketleri normal şekilde değiştir
     for key, value in replacements.items():
         tag = f"<<{key}>>"
         if tag in full_text:
