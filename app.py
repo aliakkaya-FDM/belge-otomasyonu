@@ -51,11 +51,31 @@ with col3:
         st.rerun()
 
 
+def temiz_parca(value):
+    s = str(value).strip()
+    s = re.sub(r'[\\/*?:"<>|]', "-", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s
+
+
 def temiz_dosya_adi(value):
     value = str(value).strip()
     value = re.sub(r'[\\/*?:"<>|]', "-", value)
     value = re.sub(r"\s+", "_", value)
     return value or "belge"
+
+
+def cikti_dosya_adi_olustur(ad_soyad, tc_no, evrak_adi):
+    parcalar = []
+    for p in [ad_soyad, tc_no, evrak_adi]:
+        temiz = temiz_parca(p)
+        if temiz:
+            parcalar.append(temiz)
+    if not parcalar:
+        return "belge.docx"
+    ad = ". ".join(parcalar)
+    ad = re.sub(r'[\\/*?:"<>|]', "-", ad)
+    return f"{ad}.docx"
 
 
 def hucre_degerini_duzenle(value):
@@ -147,7 +167,6 @@ def paragrafta_degistir(paragraph, replacements, sadece_sifir=False, tablo_icind
     if not etiket_eslesmeleri:
         return
 
-    # 1) Tablo dışındaki tek etiketli kalem satırlarını (ör. "İhbar Tazminatı : <<...>>") tamamen sil
     if not tablo_icinde and len(etiket_eslesmeleri) == 1:
         m = etiket_eslesmeleri[0]
         raw_key = m.group(1).strip()
@@ -167,10 +186,7 @@ def paragrafta_degistir(paragraph, replacements, sadece_sifir=False, tablo_icind
                     parent.remove(p_element)
                 return
 
-    # 2) Tablo dışında çok cümleli paragraflarda, içinde sıfır/boş/'-' etiket geçen cümleyi sil
     if not tablo_icinde:
-        # Nokta/ünlem/soru işaretinden sonra boşluk gelen yerlerden cümlelere ayır
-        # (Tarihlerdeki 31.12.2026 gibi bitişik noktaları bölmez)
         cumleler = re.split(r"(?<=[.!?])\s+", original_text)
         kalan_cumleler = []
         cumle_silindi = False
@@ -200,7 +216,6 @@ def paragrafta_degistir(paragraph, replacements, sadece_sifir=False, tablo_icind
                 paragraf_metnini_tek_seferde_yaz(paragraph, yeni_metin)
             return
 
-    # 3) Tablo içi veya cümle silinmeyen durumlarda normal etiket değişimi
     yeni_metin = metindeki_etiketleri_doldur(
         original_text, replacements, sadece_sifir=sadece_sifir
     )
@@ -264,6 +279,14 @@ def belgeyi_doldur(template_path, output_path, replacements, sadece_sifir=False)
     doc.save(output_path)
 
 
+def varsayilan_sutun_indeksi(columns, anahtar_kelimeler):
+    for idx, col in enumerate(columns):
+        low = str(col).lower()
+        if any(k in low for k in anahtar_kelimeler):
+            return idx
+    return 0
+
+
 st.subheader("1. Excel Dosyasını Yükle")
 
 excel_file = st.file_uploader(
@@ -313,9 +336,24 @@ if excel_file and word_files:
         for file in word_files:
             st.write(f"- {file.name}")
 
+        st.subheader("4. Klasör ve Dosya Adlandırma")
+
         file_name_column = st.selectbox(
             "Personel klasör adında hangi Excel sütunu kullanılsın?",
             options=df.columns,
+            index=varsayilan_sutun_indeksi(df.columns, ["ad", "personel", "isim"]),
+        )
+
+        ad_soyad_column = st.selectbox(
+            "Dosya adının başında hangi 'Ad Soyad' sütunu yer alsın?",
+            options=df.columns,
+            index=varsayilan_sutun_indeksi(df.columns, ["ad soyad", "adı soyadı", "personel", "ad"]),
+        )
+
+        tc_column = st.selectbox(
+            "Dosya adında 'T.C. Kimlik No' için hangi Excel sütunu kullanılsın?",
+            options=df.columns,
+            index=varsayilan_sutun_indeksi(df.columns, ["tc", "t.c", "kimlik"]),
         )
 
         total_files = len(df) * len(word_files)
@@ -360,13 +398,17 @@ if excel_file and word_files:
                             )
 
                         personel_klasor_adi = temiz_dosya_adi(row[file_name_column])
+                        ad_soyad_val = hucre_degerini_duzenle(row[ad_soyad_column])
+                        tc_val = hucre_degerini_duzenle(row[tc_column])
 
                         for template_path in template_paths:
                             template_name = os.path.basename(template_path)
                             template_name_without_ext = os.path.splitext(template_name)[0]
 
-                            output_file_name = (
-                                f"{temiz_dosya_adi(template_name_without_ext)}.docx"
+                            output_file_name = cikti_dosya_adi_olustur(
+                                ad_soyad=ad_soyad_val,
+                                tc_no=tc_val,
+                                evrak_adi=template_name_without_ext,
                             )
 
                             personel_folder = os.path.join(outputs_dir, personel_klasor_adi)
