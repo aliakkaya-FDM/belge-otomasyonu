@@ -109,63 +109,103 @@ def paragraf_metnini_tek_seferde_yaz(paragraph, new_text):
         paragraph.add_run(new_text)
 
 
-def paragrafta_degistir(paragraph, replacements, sadece_sifir=False, tablo_icinde=False):
-    original_text = paragraph.text
-    if not original_text or "<<" not in original_text:
-        return
-
-    # Paragraftaki tüm <<...>> etiketlerini sırayla tek geçişte işle
-    etiket_eslesmeleri = list(re.finditer(r"<<(.*?)>>", original_text))
-    if not etiket_eslesmeleri:
-        return
-
-    # Tablo dışında tek etiketli satırlarda (ödeme kalemi vb.) satır silme kontrolü
-    if not tablo_icinde and len(etiket_eslesmeleri) == 1:
-        m = etiket_eslesmeleri[0]
+def cumle_icinde_silinecek_etiket_var_mi(cumle, replacements, sadece_sifir=False):
+    for m in re.finditer(r"<<(.*?)>>", cumle):
         raw_key = m.group(1).strip()
-        if raw_key in replacements:
-            val = replacements[raw_key]
-            if silinecek_deger_mi(val, sadece_sifir=sadece_sifir):
-                kalan = (original_text[: m.start()] + original_text[m.end() :]).strip()
-                kalan_temiz = re.sub(r"[:\-–—\s]+$", "", kalan).strip()
-                if (
-                    kalan == ""
-                    or kalan_temiz == ""
-                    or re.fullmatch(r"[^<<>>\n\r]+:\s*", kalan)
-                ):
-                    p_element = paragraph._element
-                    parent = p_element.getparent()
-                    if parent is not None:
-                        parent.remove(p_element)
-                    return
+        if raw_key in replacements and silinecek_deger_mi(
+            replacements[raw_key], sadece_sifir=sadece_sifir
+        ):
+            return True
+    return False
 
-    # Parçaları soldan sağa birleştirerek değiştir (ikinci kez tarama veya tekrar riski sıfırdır)
+
+def metindeki_etiketleri_doldur(metin, replacements, sadece_sifir=False):
     sonuc_parcalari = []
     son_indeks = 0
-    degisti = False
-
-    for m in etiket_eslesmeleri:
-        sonuc_parcalari.append(original_text[son_indeks : m.start()])
+    for m in re.finditer(r"<<(.*?)>>", metin):
+        sonuc_parcalari.append(metin[son_indeks : m.start()])
         raw_key = m.group(1).strip()
-
         if raw_key in replacements:
             val = replacements[raw_key]
             if silinecek_deger_mi(val, sadece_sifir=sadece_sifir):
                 sonuc_parcalari.append("")
             else:
                 sonuc_parcalari.append(str(val))
-            degisti = True
         else:
             sonuc_parcalari.append(m.group(0))
-
         son_indeks = m.end()
+    sonuc_parcalari.append(metin[son_indeks:])
+    return "".join(sonuc_parcalari)
 
-    sonuc_parcalari.append(original_text[son_indeks:])
 
-    if degisti:
-        yeni_metin = "".join(sonuc_parcalari)
-        if yeni_metin != original_text:
-            paragraf_metnini_tek_seferde_yaz(paragraph, yeni_metin)
+def paragrafta_degistir(paragraph, replacements, sadece_sifir=False, tablo_icinde=False):
+    original_text = paragraph.text
+    if not original_text or "<<" not in original_text:
+        return
+
+    etiket_eslesmeleri = list(re.finditer(r"<<(.*?)>>", original_text))
+    if not etiket_eslesmeleri:
+        return
+
+    # 1) Tablo dışındaki tek etiketli kalem satırlarını (ör. "İhbar Tazminatı : <<...>>") tamamen sil
+    if not tablo_icinde and len(etiket_eslesmeleri) == 1:
+        m = etiket_eslesmeleri[0]
+        raw_key = m.group(1).strip()
+        if raw_key in replacements and silinecek_deger_mi(
+            replacements[raw_key], sadece_sifir=sadece_sifir
+        ):
+            kalan = (original_text[: m.start()] + original_text[m.end() :]).strip()
+            kalan_temiz = re.sub(r"[:\-–—\s]+$", "", kalan).strip()
+            if (
+                kalan == ""
+                or kalan_temiz == ""
+                or re.fullmatch(r"[^<<>>\n\r]+:\s*", kalan)
+            ):
+                p_element = paragraph._element
+                parent = p_element.getparent()
+                if parent is not None:
+                    parent.remove(p_element)
+                return
+
+    # 2) Tablo dışında çok cümleli paragraflarda, içinde sıfır/boş/'-' etiket geçen cümleyi sil
+    if not tablo_icinde:
+        # Nokta/ünlem/soru işaretinden sonra boşluk gelen yerlerden cümlelere ayır
+        # (Tarihlerdeki 31.12.2026 gibi bitişik noktaları bölmez)
+        cumleler = re.split(r"(?<=[.!?])\s+", original_text)
+        kalan_cumleler = []
+        cumle_silindi = False
+
+        for cumle in cumleler:
+            if "<<" in cumle and cumle_icinde_silinecek_etiket_var_mi(
+                cumle, replacements, sadece_sifir=sadece_sifir
+            ):
+                cumle_silindi = True
+                continue
+            dolu_cumle = metindeki_etiketleri_doldur(
+                cumle, replacements, sadece_sifir=sadece_sifir
+            )
+            if dolu_cumle.strip():
+                kalan_cumleler.append(dolu_cumle)
+
+        if cumle_silindi:
+            if not kalan_cumleler:
+                p_element = paragraph._element
+                parent = p_element.getparent()
+                if parent is not None:
+                    parent.remove(p_element)
+                return
+
+            yeni_metin = " ".join(kalan_cumleler)
+            if yeni_metin != original_text:
+                paragraf_metnini_tek_seferde_yaz(paragraph, yeni_metin)
+            return
+
+    # 3) Tablo içi veya cümle silinmeyen durumlarda normal etiket değişimi
+    yeni_metin = metindeki_etiketleri_doldur(
+        original_text, replacements, sadece_sifir=sadece_sifir
+    )
+    if yeni_metin != original_text:
+        paragraf_metnini_tek_seferde_yaz(paragraph, yeni_metin)
 
 
 def tabloda_degistir(table, replacements, sadece_sifir=False):
@@ -241,13 +281,13 @@ word_files = st.file_uploader(
     key=f"word_uploader_{st.session_state.word_key}",
 )
 
-st.subheader("3. Satır Silme Kuralı")
+st.subheader("3. Satır ve Cümle Silme Kuralı")
 
 silme_modu = st.radio(
-    "Etiket değeri 0, boş veya '-' ise satır silme davranışı:",
+    "Etiket değeri 0, boş veya '-' ise silme davranışı:",
     options=[
         "0, boş veya '-' (boş ve '-' hücreler de sıfır gibi işlenir)",
-        "Yalnızca 0 / '-' (boş hücreler boş bırakılır, satır silinmez)",
+        "Yalnızca 0 / '-' (boş hücreler boş bırakılır, cümle/satır silinmez)",
     ],
     index=0,
 )
