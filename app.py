@@ -68,7 +68,7 @@ def hucre_degerini_duzenle(value):
     if isinstance(value, float) and value.is_integer():
         return str(int(value))
 
-    return str(value)
+    return str(value).strip()
 
 
 def silinecek_deger_mi(val, sadece_sifir=False):
@@ -100,29 +100,13 @@ def satir_bolunmesini_engelle(row):
         tr_pr.append(OxmlElement("w:cantSplit"))
 
 
-def run_biçimini_koruyarak_degistir(paragraph, degisimler):
-    if not paragraph.runs:
-        return
-
-    for run in paragraph.runs:
-        if "<<" not in run.text:
-            continue
-        txt = run.text
-        for tag, yeni_deger in degisimler:
-            if tag in txt:
-                txt = txt.replace(tag, yeni_deger)
-        run.text = txt
-
-    birlesik = "".join(r.text for r in paragraph.runs)
-    if "<<" in birlesik:
-        updated = birlesik
-        for tag, yeni_deger in degisimler:
-            if tag in updated:
-                updated = updated.replace(tag, yeni_deger)
-        if updated != birlesik:
-            paragraph.runs[0].text = updated
-            for r in paragraph.runs[1:]:
-                r.text = ""
+def paragraf_metnini_tek_seferde_yaz(paragraph, new_text):
+    if paragraph.runs:
+        paragraph.runs[0].text = new_text
+        for run in paragraph.runs[1:]:
+            run.text = ""
+    else:
+        paragraph.add_run(new_text)
 
 
 def paragrafta_degistir(paragraph, replacements, sadece_sifir=False, tablo_icinde=False):
@@ -130,37 +114,58 @@ def paragrafta_degistir(paragraph, replacements, sadece_sifir=False, tablo_icind
     if not original_text or "<<" not in original_text:
         return
 
-    full_text = original_text
-    degisimler = []
+    # Paragraftaki tüm <<...>> etiketlerini sırayla tek geçişte işle
+    etiket_eslesmeleri = list(re.finditer(r"<<(.*?)>>", original_text))
+    if not etiket_eslesmeleri:
+        return
 
-    for key, value in replacements.items():
-        tag = f"<<{key}>>"
-        if tag not in full_text:
-            continue
+    # Tablo dışında tek etiketli satırlarda (ödeme kalemi vb.) satır silme kontrolü
+    if not tablo_icinde and len(etiket_eslesmeleri) == 1:
+        m = etiket_eslesmeleri[0]
+        raw_key = m.group(1).strip()
+        if raw_key in replacements:
+            val = replacements[raw_key]
+            if silinecek_deger_mi(val, sadece_sifir=sadece_sifir):
+                kalan = (original_text[: m.start()] + original_text[m.end() :]).strip()
+                kalan_temiz = re.sub(r"[:\-–—\s]+$", "", kalan).strip()
+                if (
+                    kalan == ""
+                    or kalan_temiz == ""
+                    or re.fullmatch(r"[^<<>>\n\r]+:\s*", kalan)
+                ):
+                    p_element = paragraph._element
+                    parent = p_element.getparent()
+                    if parent is not None:
+                        parent.remove(p_element)
+                    return
 
-        if silinecek_deger_mi(value, sadece_sifir=sadece_sifir):
-            kalan = full_text.replace(tag, "").strip()
-            kalan_temiz = re.sub(r"[:\-–—\s]+$", "", kalan).strip()
-            baska_etiket_var = bool(re.search(r"<<.*?>>", kalan))
+    # Parçaları soldan sağa birleştirerek değiştir (ikinci kez tarama veya tekrar riski sıfırdır)
+    sonuc_parcalari = []
+    son_indeks = 0
+    degisti = False
 
-            # Tablo dışındaki tekil kalem satırlarını (İhbar Tazminatı : <<...>> gibi) tamamen sil
-            if not tablo_icinde and not baska_etiket_var and (
-                kalan == "" or kalan_temiz == "" or re.fullmatch(r"[^<<>>\n\r]+:\s*", kalan)
-            ):
-                p_element = paragraph._element
-                parent = p_element.getparent()
-                if parent is not None:
-                    parent.remove(p_element)
-                return
+    for m in etiket_eslesmeleri:
+        sonuc_parcalari.append(original_text[son_indeks : m.start()])
+        raw_key = m.group(1).strip()
 
-            degisimler.append((tag, ""))
-            full_text = full_text.replace(tag, "")
+        if raw_key in replacements:
+            val = replacements[raw_key]
+            if silinecek_deger_mi(val, sadece_sifir=sadece_sifir):
+                sonuc_parcalari.append("")
+            else:
+                sonuc_parcalari.append(str(val))
+            degisti = True
         else:
-            degisimler.append((tag, value))
-            full_text = full_text.replace(tag, value)
+            sonuc_parcalari.append(m.group(0))
 
-    if degisimler:
-        run_biçimini_koruyarak_degistir(paragraph, degisimler)
+        son_indeks = m.end()
+
+    sonuc_parcalari.append(original_text[son_indeks:])
+
+    if degisti:
+        yeni_metin = "".join(sonuc_parcalari)
+        if yeni_metin != original_text:
+            paragraf_metnini_tek_seferde_yaz(paragraph, yeni_metin)
 
 
 def tabloda_degistir(table, replacements, sadece_sifir=False):
@@ -169,7 +174,10 @@ def tabloda_degistir(table, replacements, sadece_sifir=False):
         for cell in row.cells:
             for paragraph in cell.paragraphs:
                 paragrafta_degistir(
-                    paragraph, replacements, sadece_sifir=sadece_sifir, tablo_icinde=True
+                    paragraph,
+                    replacements,
+                    sadece_sifir=sadece_sifir,
+                    tablo_icinde=True,
                 )
 
             for nested_table in cell.tables:
@@ -181,7 +189,10 @@ def belgeyi_doldur(template_path, output_path, replacements, sadece_sifir=False)
 
     for paragraph in doc.paragraphs:
         paragrafta_degistir(
-            paragraph, replacements, sadece_sifir=sadece_sifir, tablo_icinde=False
+            paragraph,
+            replacements,
+            sadece_sifir=sadece_sifir,
+            tablo_icinde=False,
         )
 
     for table in doc.tables:
@@ -190,7 +201,10 @@ def belgeyi_doldur(template_path, output_path, replacements, sadece_sifir=False)
     for section in doc.sections:
         for paragraph in section.header.paragraphs:
             paragrafta_degistir(
-                paragraph, replacements, sadece_sifir=sadece_sifir, tablo_icinde=False
+                paragraph,
+                replacements,
+                sadece_sifir=sadece_sifir,
+                tablo_icinde=False,
             )
 
         for table in section.header.tables:
@@ -198,7 +212,10 @@ def belgeyi_doldur(template_path, output_path, replacements, sadece_sifir=False)
 
         for paragraph in section.footer.paragraphs:
             paragrafta_degistir(
-                paragraph, replacements, sadece_sifir=sadece_sifir, tablo_icinde=False
+                paragraph,
+                replacements,
+                sadece_sifir=sadece_sifir,
+                tablo_icinde=False,
             )
 
         for table in section.footer.tables:
@@ -212,7 +229,7 @@ st.subheader("1. Excel Dosyasını Yükle")
 excel_file = st.file_uploader(
     "Excel dosyasını yükle",
     type=["xlsx"],
-    key=f"excel_uploader_{st.session_state.excel_key}"
+    key=f"excel_uploader_{st.session_state.excel_key}",
 )
 
 st.subheader("2. Word Şablonlarını Yükle")
@@ -221,7 +238,7 @@ word_files = st.file_uploader(
     "Word şablonlarını yükle - birden fazla Word seçebilirsin",
     type=["docx"],
     accept_multiple_files=True,
-    key=f"word_uploader_{st.session_state.word_key}"
+    key=f"word_uploader_{st.session_state.word_key}",
 )
 
 st.subheader("3. Satır Silme Kuralı")
@@ -258,7 +275,7 @@ if excel_file and word_files:
 
         file_name_column = st.selectbox(
             "Personel klasör adında hangi Excel sütunu kullanılsın?",
-            options=df.columns
+            options=df.columns,
         )
 
         total_files = len(df) * len(word_files)
@@ -295,11 +312,12 @@ if excel_file and word_files:
                     template_paths.append(template_path)
 
                 with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as zip_file:
-                    for index, row in df.iterrows():
+                    for _, row in df.iterrows():
                         replacements = {}
-
                         for column in df.columns:
-                            replacements[column] = hucre_degerini_duzenle(row[column])
+                            replacements[str(column).strip()] = hucre_degerini_duzenle(
+                                row[column]
+                            )
 
                         personel_klasor_adi = temiz_dosya_adi(row[file_name_column])
 
@@ -325,7 +343,7 @@ if excel_file and word_files:
 
                             zip_path = os.path.join(
                                 personel_klasor_adi,
-                                output_file_name
+                                output_file_name,
                             )
 
                             zip_file.write(output_path, zip_path)
@@ -344,7 +362,7 @@ if excel_file and word_files:
                 label="ZIP olarak indir",
                 data=zip_buffer,
                 file_name="olusturulan_belgeler.zip",
-                mime="application/zip"
+                mime="application/zip",
             )
 
     except Exception as e:
